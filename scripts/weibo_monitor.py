@@ -46,7 +46,7 @@ import time
 
 import json
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from html import unescape
 
@@ -650,6 +650,264 @@ def enrich_all_posts(posts, session):
 
 
 
+# ============================================================
+
+# 目录置顶索引
+
+# GitHub 网页单个目录最多只显示 1000 项，超出部分不显示。
+
+# 生成 00_最新.md（文件名以 0 开头，字典序一定排在 2026-xx.md 之前），
+
+# 让最新 N 条博文恒在目录第一屏，被截掉的只会是更早的归档。
+
+# ============================================================
+
+INDEX_FILENAME = "00_最新.md"
+
+INDEX_LIMIT = 120
+
+INDEX_TITLE_MAX = 40
+
+CST = timezone(timedelta(hours=8))
+
+def _parse_pub_time(text):
+
+    """'Mon Nov 30 09:59:18 +0800 2026' / '2026-11-30 09:59:18' -> naive UTC+8 datetime."""
+
+    for fmt in ("%a %b %d %H:%M:%S %z %Y", "%Y-%m-%d %H:%M:%S"):
+
+        try:
+
+            dt = datetime.strptime(text, fmt)
+
+            if dt.tzinfo is not None:
+
+                dt = dt.astimezone(CST).replace(tzinfo=None)
+
+            return dt
+
+        except ValueError:
+
+            continue
+
+    return None
+
+def _fallback_dt_from_name(name):
+
+    """Archive file YYYY-MM-DD_HH-MM.md -> datetime (used when 发布时间 is missing)."""
+
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})\.md$", name)
+
+    if not m:
+
+        return None
+
+    try:
+
+        return datetime(*[int(x) for x in m.groups()])
+
+    except ValueError:
+
+        return None
+
+def _parse_archive_file(filepath, fallback_dt):
+
+    """Extract (published_dt, title, link, filename) entries from one archive file."""
+
+    entries = []
+
+    basename = os.path.basename(filepath)
+
+    try:
+
+        with open(filepath, "r", encoding="utf-8") as f:
+
+            lines = f.read().splitlines()
+
+    except Exception as e:
+
+        print(f"  Warning: Could not read {filepath}: {e}")
+
+        return entries
+
+    state = {"title": None, "link": None, "published": None}
+
+    def flush():
+
+        if state["title"] and state["link"]:
+
+            entries.append((state["published"] or fallback_dt, state["title"], state["link"], basename))
+
+    for line in lines:
+
+        s = line.strip()
+
+        m = re.match(r"^###\s*\d+\.\s*(.*)$", s)
+
+        if m:
+
+            flush()
+
+            state["title"] = m.group(1).strip()
+
+            state["link"] = None
+
+            state["published"] = None
+
+            continue
+
+        m = re.match(r"^\*\*链接\*\*:\s*(\S+)", s)
+
+        if m and state["title"]:
+
+            state["link"] = m.group(1)
+
+            continue
+
+        m = re.match(r"^\*\*发布时间\*\*:\s*(.+)$", s)
+
+        if m and state["title"]:
+
+            state["published"] = _parse_pub_time(m.group(1).strip())
+
+    flush()
+
+    return entries
+
+def _md_safe(text):
+
+    """Make text safe for a markdown table cell and cap its length."""
+
+    text = " ".join(text.split()).replace("|", "｜")
+
+    if len(text) > INDEX_TITLE_MAX:
+
+        text = text[:INDEX_TITLE_MAX] + "…"
+
+    return text or "（无标题）"
+
+def rebuild_index(blogger):
+
+    """Rebuild <dir>/00_最新.md. Returns True only when the file content actually changed."""
+
+    blogger_dir = blogger.get("dir")
+
+    if not blogger_dir or not os.path.isdir(blogger_dir):
+
+        return False
+
+    index_path = os.path.join(blogger_dir, INDEX_FILENAME)
+
+    archives = sorted(
+
+        f for f in os.listdir(blogger_dir)
+
+        if f.endswith(".md") and f != INDEX_FILENAME
+
+    )
+
+    if not archives:
+
+        return False
+
+    collected = []
+
+    for name in reversed(archives):
+
+        fallback = _fallback_dt_from_name(name)
+
+        collected.extend(_parse_archive_file(os.path.join(blogger_dir, name), fallback))
+
+        if len(collected) >= INDEX_LIMIT * 2:
+
+            break
+
+    seen = set()
+
+    rows = []
+
+    for published, title, link, name in collected:
+
+        if link in seen:
+
+            continue
+
+        seen.add(link)
+
+        rows.append((published, title, link, name))
+
+    rows.sort(key=lambda r: r[0] or datetime.min, reverse=True)
+
+    rows = rows[:INDEX_LIMIT]
+
+    if not rows:
+
+        return False
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    out = [f"# {blogger.get('name', '')} · 最新博文", ""]
+
+    out.append("> 本文件在每次抓到新博文后由脚本自动重建，文件名以 `0` 开头，恒排在目录最前。"
+
+               "GitHub 网页单个目录最多显示 1000 项，显示不出来的只是更早的归档，最新内容始终在这里。")
+
+    out.append("")
+
+    out.append(f"> 更新时间：{now_str}　｜　收录最近 {len(rows)} 条（按发布时间倒序）　｜　归档文件 {len(archives)} 个")
+
+    out.append("")
+
+    out.append("| # | 发布时间 | 标题 | 原文 | 存档 |")
+
+    out.append("|---|----------|------|------|------|")
+
+    for i, (published, title, link, name) in enumerate(rows, 1):
+
+        when = published.strftime("%m-%d %H:%M") if published else "—"
+
+        out.append(f"| {i} | {when} | {_md_safe(title)} | [微博]({link}) | [md]({name}) |")
+
+    out.append("")
+
+    out.append("> 数据来源：weibo.com AJAX API（全文抓取）　｜　由 scripts/weibo_monitor.py 自动生成，请勿手动编辑")
+
+    content = "\n".join(out) + "\n"
+
+    old = ""
+
+    if os.path.exists(index_path):
+
+        try:
+
+            with open(index_path, "r", encoding="utf-8") as f:
+
+                old = f.read()
+
+        except Exception:
+
+            old = ""
+
+    if old == content:
+
+        return False
+
+    try:
+
+        with open(index_path, "w", encoding="utf-8") as f:
+
+            f.write(content)
+
+        print(f"  Index rebuilt: {index_path} ({len(rows)} entries)")
+
+        return True
+
+    except Exception as e:
+
+        print(f"  Warning: Could not write index {index_path}: {e}")
+
+        return False
+
 def process_blogger(blogger, session):
 
     blogger_dir = blogger["dir"]
@@ -696,7 +954,7 @@ def process_blogger(blogger, session):
 
 
 
-    md_files = [f for f in os.listdir(blogger_dir) if f.endswith(".md")]
+    md_files = [f for f in os.listdir(blogger_dir) if f.endswith(".md") and f != INDEX_FILENAME]
 
     is_first_run = len(md_files) == 0
 
@@ -782,6 +1040,8 @@ def process_blogger(blogger, session):
 
         print(f"  Saved {len(posts_to_save)} posts to {filepath}")
 
+        rebuild_index(blogger)
+
         return "saved"
 
     except Exception as e:
@@ -850,6 +1110,14 @@ def main():
             any_failed = True
 
 
+
+    # 补建缺失的置顶索引（首次启用或新增博主时生效）
+
+    for blogger in BLOGGERS:
+
+        if not os.path.exists(os.path.join(blogger["dir"], INDEX_FILENAME)):
+
+            rebuild_index(blogger)
 
     print(f"\n{'=' * 60}")
 
