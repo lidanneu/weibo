@@ -778,6 +778,8 @@ def _md_safe(text):
 
     """Make text safe for a markdown table cell and cap its length."""
 
+    text = re.sub(r"[\u200b-\u200f\ufeff\u2060]", "", text)
+
     text = " ".join(text.split()).replace("|", "｜")
 
     if len(text) > INDEX_TITLE_MAX:
