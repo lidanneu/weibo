@@ -670,6 +670,220 @@ INDEX_TITLE_MAX = 40
 
 CST = timezone(timedelta(hours=8))
 
+# 链接存活检测：博文被博主删除后，索引里给对应条目加「原帖已删」标记。
+
+# 结果缓存在 .link_status.json，每轮运行只探测有限条数，避免触发风控。
+
+LINK_STATUS_FILE = ".link_status.json"
+
+LINK_CHECK_BUDGET = 25
+
+RECHECK_DAYS = 7
+
+_link_status_cache = None
+
+_check_budget = LINK_CHECK_BUDGET
+
+def get_link_status():
+
+    global _link_status_cache
+
+    if _link_status_cache is None:
+
+        try:
+
+            with open(LINK_STATUS_FILE, "r", encoding="utf-8") as f:
+
+                _link_status_cache = json.load(f)
+
+        except Exception:
+
+            _link_status_cache = {}
+
+    return _link_status_cache
+
+def save_link_status(status):
+
+    try:
+
+        with open(LINK_STATUS_FILE, "w", encoding="utf-8") as f:
+
+            json.dump(status, f, ensure_ascii=False, indent=0, sort_keys=True)
+
+            f.write("\n")
+
+    except Exception as e:
+
+        print(f"  Warning: Could not write {LINK_STATUS_FILE}: {e}")
+
+def _mid_of(link):
+
+    return link.rstrip("/").split("/")[-1]
+
+def _needs_check(mid, status):
+
+    entry = status.get(mid)
+
+    if not entry or "s" not in entry:
+
+        return True
+
+    try:
+
+        age = (datetime.now() - datetime.strptime(entry.get("t", ""), "%Y-%m-%d")).days
+
+        return age >= RECHECK_DAYS
+
+    except Exception:
+
+        return True
+
+def probe_link_status(mid, session):
+
+    """'alive' / 'deleted' / 'hidden'；None 表示接口异常，留待下次重试。"""
+
+    try:
+
+        resp = session.get("https://weibo.com/ajax/statuses/show", params={"id": mid}, timeout=15)
+
+        if resp.status_code != 200:
+
+            return None
+
+        data = resp.json()
+
+    except Exception:
+
+        return None
+
+    if data.get("ok") == 1:
+
+        return "alive"
+
+    if data.get("error_code") == 20101:
+
+        return "deleted"
+
+    msg = str(data.get("message") or "")
+
+    if "不存在" in msg or "删除" in msg:
+
+        return "deleted"
+
+    return "hidden"
+
+def check_links(links, session, status):
+
+    """按顺序探测需要复检的链接，受全局预算约束。返回本次得到的有效结果条数。"""
+
+    global _check_budget
+
+    checked = 0
+
+    fails = 0
+
+    for link in links:
+
+        if _check_budget <= 0:
+
+            break
+
+        mid = _mid_of(link)
+
+        if not mid.isdigit() or not _needs_check(mid, status):
+
+            continue
+
+        _check_budget -= 1
+
+        state = probe_link_status(mid, session)
+
+        if state is None:
+
+            fails += 1
+
+            if fails >= 3:
+
+                print("  Warning: status API not responding, pause checking")
+
+                break
+
+            continue
+
+        fails = 0
+
+        status[mid] = {"s": state, "t": datetime.now().strftime("%Y-%m-%d")}
+
+        checked += 1
+
+        time.sleep(0.4)
+
+    return checked
+
+def _link_cell(link, status):
+
+    state = (status.get(_mid_of(link)) or {}).get("s")
+
+    if state == "deleted":
+
+        return f"[微博]({link}) · **原帖已删**"
+
+    if state == "hidden":
+
+        return f"[微博]({link}) · 不可见"
+
+    return f"[微博]({link})"
+
+def sweep_link_status(session):
+
+    """每轮运行补齐索引内链接的存活状态；有新增结果时刷新索引。"""
+
+    status = get_link_status()
+
+    checked = 0
+
+    for blogger in BLOGGERS:
+
+        index_path = os.path.join(blogger["dir"], INDEX_FILENAME)
+
+        if not os.path.exists(index_path):
+
+            continue
+
+        try:
+
+            with open(index_path, "r", encoding="utf-8") as f:
+
+                lines = f.read().splitlines()
+
+        except Exception:
+
+            continue
+
+        links = re.findall(r"\[微博\]\((https://weibo\.com/\d+/\d+)\)", "\n".join(lines))
+
+        checked += check_links(links, session, status)
+
+        if _check_budget <= 0:
+
+            break
+
+    if not checked:
+
+        print("  Link status: nothing to check")
+
+        return 0
+
+    save_link_status(status)
+
+    print(f"  Link status updated: {checked} checked, {len(status)} cached total")
+
+    for blogger in BLOGGERS:
+
+        rebuild_index(blogger, session)
+
+    return checked
+
 def _parse_pub_time(text):
 
     """'Mon Nov 30 09:59:18 +0800 2026' / '2026-11-30 09:59:18' -> naive UTC+8 datetime."""
@@ -788,7 +1002,7 @@ def _md_safe(text):
 
     return text or "（无标题）"
 
-def rebuild_index(blogger):
+def rebuild_index(blogger, session=None):
 
     """Rebuild <dir>/00_最新.md. Returns True only when the file content actually changed."""
 
@@ -846,6 +1060,12 @@ def rebuild_index(blogger):
 
         return False
 
+    status = get_link_status()
+
+    if session is not None and check_links([r[2] for r in rows], session, status):
+
+        save_link_status(status)
+
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     out = [f"# {blogger.get('name', '')} · 最新博文", ""]
@@ -858,6 +1078,14 @@ def rebuild_index(blogger):
 
     out.append(f"> 更新时间：{now_str}　｜　收录最近 {len(rows)} 条（按发布时间倒序）　｜　归档文件 {len(archives)} 个")
 
+    deleted = sum(1 for r in rows if (status.get(_mid_of(r[2])) or {}).get("s") == "deleted")
+
+    checked = sum(1 for r in rows if (status.get(_mid_of(r[2])) or {}).get("s"))
+
+    out.append("")
+
+    out.append(f"> 链接校验：已检测 {checked}/{len(rows)} 条　｜　原帖已删 {deleted} 条（链接失效，正文仍可从存档 md 查看）")
+
     out.append("")
 
     out.append("| # | 发布时间 | 标题 | 原文 | 存档 |")
@@ -868,7 +1096,7 @@ def rebuild_index(blogger):
 
         when = published.strftime("%m-%d %H:%M") if published else "—"
 
-        out.append(f"| {i} | {when} | {_md_safe(title)} | [微博]({link}) | [md]({name}) |")
+        out.append(f"| {i} | {when} | {_md_safe(title)} | {_link_cell(link, status)} | [md]({name}) |")
 
     out.append("")
 
@@ -1042,7 +1270,7 @@ def process_blogger(blogger, session):
 
         print(f"  Saved {len(posts_to_save)} posts to {filepath}")
 
-        rebuild_index(blogger)
+        rebuild_index(blogger, session)
 
         return "saved"
 
@@ -1119,7 +1347,11 @@ def main():
 
         if not os.path.exists(os.path.join(blogger["dir"], INDEX_FILENAME)):
 
-            rebuild_index(blogger)
+            rebuild_index(blogger, session)
+
+    # 每轮补检若干条链接，供索引显示「原帖已删」
+
+    sweep_link_status(session)
 
     print(f"\n{'=' * 60}")
 
